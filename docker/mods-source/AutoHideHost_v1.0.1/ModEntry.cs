@@ -20,7 +20,7 @@ namespace AutoHideHost
         private string lastActivitySource = "载入存档";
         private string lastSleepStatus;
         private bool AutomationActive => Config.Enabled && (!Config.OnlyWhenIdle
-            || idleTimer.IsIdle(clock.Elapsed, Config.IdleMinutes));
+            || isSleepInProgress || idleTimer.IsIdle(Game1.timeOfDay, Config.IdleGameMinutes));
 
         private bool isHostHidden = false;
         private bool hasTriggeredSleep = false;
@@ -87,7 +87,7 @@ namespace AutoHideHost
                 return false;
 
             lastActivitySource = source;
-            idleTimer.RecordActivity(clock.Elapsed);
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
             return true;
         }
 
@@ -106,7 +106,7 @@ namespace AutoHideHost
             heldButtons.Clear();
             lastActivitySource = "载入存档";
             lastSleepStatus = null;
-            idleTimer.RecordActivity(clock.Elapsed);
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
             if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle)
                 return;
 
@@ -127,6 +127,8 @@ namespace AutoHideHost
         {
             if (!Context.IsMainPlayer)
                 return;
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
+            lastActivitySource = "新的一天";
             hasTriggeredSleep = false;
             isSleepInProgress = false;
             handledReadyCheck = false;  // v1.4.0: 重置ReadyCheck标志
@@ -321,6 +323,7 @@ namespace AutoHideHost
             if (!Context.IsWorldReady || !Context.IsMainPlayer)
                 return;
 
+            idleTimer.ObserveClock(clock.Elapsed, Game1.timeOfDay);
             if (Config.OnlyWhenIdle)
             {
                 if (!Game1.game1.IsActive)
@@ -338,6 +341,8 @@ namespace AutoHideHost
             }
             if (e.IsMultipleOf(60))
                 LogSleepStatus(false);
+            if (Config.Enabled && Config.InstantSleepWhenReady && e.IsMultipleOf(15))
+                CheckAndAutoSleep();
             if (!AutomationActive)
                 return;
 
@@ -497,11 +502,6 @@ namespace AutoHideHost
                 return;
             }
 
-            if (e.Ticks % 15 == 0 && Config.InstantSleepWhenReady)
-            {
-                CheckAndAutoSleep();
-            }
-
             if (e.Ticks % 60 == 0)
             {
                 CheckAndAutoPause();
@@ -572,7 +572,7 @@ namespace AutoHideHost
             if (!Context.IsMainPlayer || !Config.InstantSleepWhenReady)
                 return;
 
-            if (!Context.IsWorldReady || hasTriggeredSleep || needToSleep)
+            if (!Context.IsWorldReady || hasTriggeredSleep || needToSleep || isSleepInProgress || !Context.IsPlayerFree)
                 return;
 
             // 跳过菜单检查
@@ -586,22 +586,17 @@ namespace AutoHideHost
                 .Where(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID)
                 .ToList();
 
-            if (onlineFarmhands.Count == 0)
-                return;
 
             try
             {
                 // 检查所有玩家是否真正上床睡觉
-                bool allFarmhandsInBed = onlineFarmhands.All(IsReadyForBed);
-
-                if (!allFarmhandsInBed)
+                int ready = onlineFarmhands.Count(IsReadyForBed);
+                if (!idleTimer.ShouldSleep(clock.Elapsed, Game1.timeOfDay, Config.IdleGameMinutes,
+                    onlineFarmhands.Count, ready, Config.OnlyWhenIdle))
                     return;
 
-                // 所有玩家都在床上了，触发睡眠
-                this.Monitor.Log($"检测到所有 {onlineFarmhands.Count} 名玩家已上床，准备让主机睡觉", LogLevel.Info);
-
-                // v1.2.2: 使用Always On Server的方法
-                GoToBed();
+                this.Monitor.Log($"自动回床：游戏时间 {Game1.timeOfDay}，朋友已上床 {ready}/{onlineFarmhands.Count}", LogLevel.Info);
+                GoToBed(onlineFarmhands.Count == 0);
 
                 hasTriggeredSleep = true;
                 this.Monitor.Log("✓ 主机已进入睡眠流程", LogLevel.Info);
@@ -617,7 +612,7 @@ namespace AutoHideHost
         /// v1.3.2: 修复Desert唤醒问题 - 确保房主在FarmHouse醒来
         /// 关键：设置lastSleepLocation和lastSleepPoint确保正确唤醒
         /// </summary>
-        private void GoToBed()
+        private void GoToBed(bool solo)
         {
             try
             {
@@ -644,7 +639,8 @@ namespace AutoHideHost
                 this.Monitor.Log($"传送主机到FarmHouse床上 ({bedX}, {bedY})", LogLevel.Info);
 
                 // 预先标记事件
-                PreventSleepEvents();
+                if (!solo)
+                    PreventSleepEvents();
 
                 // 设置睡眠进行标志
                 isSleepInProgress = true;
@@ -947,7 +943,7 @@ namespace AutoHideHost
             {
                 lastSleepStatus = state;
                 int seconds = (int)idleTimer.Elapsed(clock.Elapsed).TotalSeconds;
-                this.Monitor.Log($"睡眠诊断：{state}；空闲 {seconds} 秒，阈值 {Config.IdleMinutes} 分钟，最近活动={lastActivitySource}", LogLevel.Info);
+                this.Monitor.Log($"睡眠诊断：{state}；空闲 {idleTimer.GameMinutesIdle(Game1.timeOfDay)} 游戏分钟 / {seconds} 现实秒，阈值 {Config.IdleGameMinutes} 游戏分钟，最近活动={lastActivitySource}", LogLevel.Info);
             }
         }
 
@@ -956,7 +952,7 @@ namespace AutoHideHost
             this.Monitor.Log("=== AutoHideHost 模组状态 ===", LogLevel.Info);
             this.Monitor.Log($"模组版本: {this.ModManifest.Version}", LogLevel.Info);
             this.Monitor.Log($"启用状态: {Config.Enabled}", LogLevel.Info);
-            this.Monitor.Log($"仅空闲时挂机: {Config.OnlyWhenIdle}，等待分钟: {Config.IdleMinutes}，当前挂机: {Context.IsWorldReady && AutomationActive}", LogLevel.Info);
+            this.Monitor.Log($"仅空闲时挂机: {Config.OnlyWhenIdle}，等待（游戏分钟）: {Config.IdleGameMinutes}，当前挂机: {Context.IsWorldReady && AutomationActive}", LogLevel.Info);
             this.Monitor.Log($"房主隐藏: {isHostHidden}", LogLevel.Info);
             if (Context.IsWorldReady)
             {

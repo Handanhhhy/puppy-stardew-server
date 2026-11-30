@@ -5,10 +5,10 @@
   "AutoHideOnLoad.tooltip": "Move the host to the configured hiding spot when the farm opens.",
   "AutoHideDaily.name": "Hide the host each morning",
   "AutoHideDaily.tooltip": "Move the host back to the hiding spot at the start of each day.",
-  "InstantSleepWhenReady.name": "Sleep when farmhands are ready",
-  "InstantSleepWhenReady.tooltip": "Put the host to bed once all online farmhands are in bed. Requires at least one online farmhand.",
+  "InstantSleepWhenReady.name": "Automatic bedtime",
+  "InstantSleepWhenReady.tooltip": "Sleep once all farmhands are in bed. In idle mode, the timeout drops to 10 game minutes after midnight. If the clock stalls while friends wait, 30 real seconds of inactivity suffice. Alone from 1:30 AM, sleep after 7 real seconds without input.",
   "OnlyWhenIdle.name": "Only automate when idle",
   "OnlyWhenIdle.tooltip": "Pause automation on input and idle in place. This mode skips hiding on farm load and each morning.",
-  "IdleMinutes.name": "Idle timeout (minutes)",
-  "IdleMinutes.tooltip": "How long to wait without game input before automating. Defaults to 10 minutes."
+  "IdleGameMinutes.name": "Idle timeout (in-game minutes)",
+  "IdleGameMinutes.tooltip": "Uses the farm clock. The default is 30 in-game minutes, e.g. 8:00 to 8:30 PM."
 }

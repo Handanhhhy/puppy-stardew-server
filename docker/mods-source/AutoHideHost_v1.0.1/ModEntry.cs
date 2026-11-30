@@ -17,6 +17,8 @@ namespace AutoHideHost
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly IdleTimer idleTimer = new IdleTimer();
         private readonly HashSet<SButton> heldButtons = new HashSet<SButton>();
+        private string lastActivitySource = "载入存档";
+        private string lastSleepStatus;
         private bool AutomationActive => Config.Enabled && (!Config.OnlyWhenIdle
             || idleTimer.IsIdle(clock.Elapsed, Config.IdleMinutes));
 
@@ -62,28 +64,29 @@ namespace AutoHideHost
 
             helper.Events.Input.ButtonPressed += (_, e) =>
             {
-                if (TrackInput())
+                if (TrackInput("按下按键"))
                     heldButtons.Add(e.Button);
             };
             helper.Events.Input.ButtonReleased += (_, e) =>
             {
                 heldButtons.Remove(e.Button);
-                TrackInput();
+                TrackInput("释放按键");
             };
             helper.Events.Input.CursorMoved += (_, e) =>
             {
                 if (e.OldPosition.ScreenPixels != e.NewPosition.ScreenPixels)
-                    TrackInput();
+                    TrackInput("移动鼠标");
             };
-            helper.Events.Input.MouseWheelScrolled += (_, e) => TrackInput();
+            helper.Events.Input.MouseWheelScrolled += (_, e) => TrackInput("滚动鼠标");
             RegisterCommands();
         }
 
-        private bool TrackInput()
+        private bool TrackInput(string source)
         {
             if (!Context.IsWorldReady || !Context.IsMainPlayer || !Game1.game1.IsActive)
                 return false;
 
+            lastActivitySource = source;
             idleTimer.RecordActivity(clock.Elapsed);
             return true;
         }
@@ -101,6 +104,8 @@ namespace AutoHideHost
         private void OnSaveLoaded(object sender, SaveLoadedEventArgs e)
         {
             heldButtons.Clear();
+            lastActivitySource = "载入存档";
+            lastSleepStatus = null;
             idleTimer.RecordActivity(clock.Elapsed);
             if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle)
                 return;
@@ -324,13 +329,15 @@ namespace AutoHideHost
                 {
                     heldButtons.RemoveWhere(button => !this.Helper.Input.IsDown(button));
                     if (heldButtons.Count > 0)
-                        idleTimer.RecordActivity(clock.Elapsed);
+                        TrackInput("持续按住按键");
                 }
 
                 // Idle mode leaves the host in place, including when a farmhand joins.
                 needRehide = false;
                 guardWindowEnd = null;
             }
+            if (e.IsMultipleOf(60))
+                LogSleepStatus(false);
             if (!AutomationActive)
                 return;
 
@@ -585,8 +592,7 @@ namespace AutoHideHost
             try
             {
                 // 检查所有玩家是否真正上床睡觉
-                bool allFarmhandsInBed = onlineFarmhands.All(farmer =>
-                    farmer.isInBed.Value && farmer.timeWentToBed.Value > 0);
+                bool allFarmhandsInBed = onlineFarmhands.All(IsReadyForBed);
 
                 if (!allFarmhandsInBed)
                     return;
@@ -928,6 +934,23 @@ namespace AutoHideHost
                 HideHost();
         }
 
+        private static bool IsReadyForBed(Farmer farmer) =>
+            farmer.isInBed.Value && farmer.timeWentToBed.Value > 0;
+
+        private void LogSleepStatus(bool force)
+        {
+            var friends = Game1.getOnlineFarmers().Where(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID).ToList();
+            int ready = friends.Count(IsReadyForBed);
+            string menu = Game1.activeClickableMenu?.GetType().Name ?? "无";
+            string state = $"挂机={AutomationActive}，自动睡觉={Config.InstantSleepWhenReady}，朋友上床={ready}/{friends.Count}，房主菜单={menu}，已触发睡眠={hasTriggeredSleep}";
+            if (force || state != lastSleepStatus)
+            {
+                lastSleepStatus = state;
+                int seconds = (int)idleTimer.Elapsed(clock.Elapsed).TotalSeconds;
+                this.Monitor.Log($"睡眠诊断：{state}；空闲 {seconds} 秒，阈值 {Config.IdleMinutes} 分钟，最近活动={lastActivitySource}", LogLevel.Info);
+            }
+        }
+
         private void OnCommand_Status(string command, string[] args)
         {
             this.Monitor.Log("=== AutoHideHost 模组状态 ===", LogLevel.Info);
@@ -937,6 +960,7 @@ namespace AutoHideHost
             this.Monitor.Log($"房主隐藏: {isHostHidden}", LogLevel.Info);
             if (Context.IsWorldReady)
             {
+                LogSleepStatus(true);
                 // 修复：显示真实在线玩家数
                 int onlinePlayers = Game1.getOnlineFarmers()
                     .Count(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID);

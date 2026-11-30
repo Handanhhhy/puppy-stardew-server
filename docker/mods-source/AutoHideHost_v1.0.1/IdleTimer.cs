@@ -8,7 +8,9 @@ namespace AutoHideHost
 
         public void RecordActivity(TimeSpan now) => lastActivity = now;
 
+        public TimeSpan Elapsed(TimeSpan now) => now - lastActivity;
+
         public bool IsIdle(TimeSpan now, int minutes)
-            => now - lastActivity >= TimeSpan.FromMinutes(Math.Clamp(minutes, 1, 120));
+            => Elapsed(now) >= TimeSpan.FromMinutes(Math.Clamp(minutes, 1, 120));
     }
 }

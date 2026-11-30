@@ -1,5 +1,7 @@
 using System;
 using System.Linq;
+using System.Collections.Generic;
+using System.Diagnostics;
 using Microsoft.Xna.Framework;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
@@ -12,6 +14,12 @@ namespace AutoHideHost
     public class ModEntry : Mod
     {
         private ModConfig Config;
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly IdleTimer idleTimer = new IdleTimer();
+        private readonly HashSet<SButton> heldButtons = new HashSet<SButton>();
+        private bool AutomationActive => Config.Enabled && (!Config.OnlyWhenIdle
+            || idleTimer.IsIdle(clock.Elapsed, Config.IdleMinutes));
+
         private bool isHostHidden = false;
         private bool hasTriggeredSleep = false;
         private bool needToSleep = false;
@@ -52,7 +60,32 @@ namespace AutoHideHost
             helper.Events.Multiplayer.PeerConnected += OnPeerConnected;  // 玩家连接时启动守护窗口
             helper.Events.Player.Warped += OnWarped;  // 监控房主传送
 
+            helper.Events.Input.ButtonPressed += (_, e) =>
+            {
+                if (TrackInput())
+                    heldButtons.Add(e.Button);
+            };
+            helper.Events.Input.ButtonReleased += (_, e) =>
+            {
+                heldButtons.Remove(e.Button);
+                TrackInput();
+            };
+            helper.Events.Input.CursorMoved += (_, e) =>
+            {
+                if (e.OldPosition.ScreenPixels != e.NewPosition.ScreenPixels)
+                    TrackInput();
+            };
+            helper.Events.Input.MouseWheelScrolled += (_, e) => TrackInput();
             RegisterCommands();
+        }
+
+        private bool TrackInput()
+        {
+            if (!Context.IsWorldReady || !Context.IsMainPlayer || !Game1.game1.IsActive)
+                return false;
+
+            idleTimer.RecordActivity(clock.Elapsed);
+            return true;
         }
 
         private void OnGameLaunched(object sender, GameLaunchedEventArgs e)
@@ -67,7 +100,9 @@ namespace AutoHideHost
 
         private void OnSaveLoaded(object sender, SaveLoadedEventArgs e)
         {
-            if (!Context.IsMainPlayer || !Config.Enabled)
+            heldButtons.Clear();
+            idleTimer.RecordActivity(clock.Elapsed);
+            if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle)
                 return;
 
             // v1.4.1: 启动 Always On Server 检查（延迟3秒，等待ServerAutoLoad设置多人模式）
@@ -95,7 +130,7 @@ namespace AutoHideHost
             lastSkippedEventId = null;
             lastSkipTime = null;
 
-            if (!Config.Enabled || !Config.AutoHideDaily)
+            if (!Config.Enabled || Config.OnlyWhenIdle || !Config.AutoHideDaily)
                 return;
 
             HideHost();
@@ -116,7 +151,7 @@ namespace AutoHideHost
         /// </summary>
         private void OnMenuChanged(object sender, MenuChangedEventArgs e)
         {
-            if (!Context.IsMainPlayer || !Config.Enabled)
+            if (!Context.IsMainPlayer || !AutomationActive)
                 return;
 
             // 重置ReadyCheck标志（新菜单出现时）
@@ -226,7 +261,7 @@ namespace AutoHideHost
         /// </summary>
         private void OnSaving(object sender, SavingEventArgs e)
         {
-            if (!Context.IsMainPlayer || !Config.Enabled)
+            if (!Context.IsMainPlayer || !AutomationActive)
                 return;
 
             this.Monitor.Log($"OnSaving事件触发 - 当前位置: {Game1.player.currentLocation?.Name}", LogLevel.Info);
@@ -278,7 +313,25 @@ namespace AutoHideHost
 
         private void OnUpdateTicked(object sender, UpdateTickedEventArgs e)
         {
-            if (!Config.Enabled || !Context.IsMainPlayer)
+            if (!Context.IsWorldReady || !Context.IsMainPlayer)
+                return;
+
+            if (Config.OnlyWhenIdle)
+            {
+                if (!Game1.game1.IsActive)
+                    heldButtons.Clear();
+                else if (heldButtons.Count > 0)
+                {
+                    heldButtons.RemoveWhere(button => !this.Helper.Input.IsDown(button));
+                    if (heldButtons.Count > 0)
+                        idleTimer.RecordActivity(clock.Elapsed);
+                }
+
+                // Idle mode leaves the host in place, including when a farmhand joins.
+                needRehide = false;
+                guardWindowEnd = null;
+            }
+            if (!AutomationActive)
                 return;
 
             // v1.1.8: 处理延迟重新隐藏
@@ -880,6 +933,7 @@ namespace AutoHideHost
             this.Monitor.Log("=== AutoHideHost 模组状态 ===", LogLevel.Info);
             this.Monitor.Log($"模组版本: {this.ModManifest.Version}", LogLevel.Info);
             this.Monitor.Log($"启用状态: {Config.Enabled}", LogLevel.Info);
+            this.Monitor.Log($"仅空闲时挂机: {Config.OnlyWhenIdle}，等待分钟: {Config.IdleMinutes}，当前挂机: {Context.IsWorldReady && AutomationActive}", LogLevel.Info);
             this.Monitor.Log($"房主隐藏: {isHostHidden}", LogLevel.Info);
             if (Context.IsWorldReady)
             {
@@ -1125,7 +1179,7 @@ namespace AutoHideHost
         /// </summary>
         private void OnPeerConnected(object sender, PeerConnectedEventArgs e)
         {
-            if (!Context.IsMainPlayer || !Config.Enabled || !Config.PreventHostFarmWarp)
+            if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle || !Config.PreventHostFarmWarp)
                 return;
 
             // 启动/刷新守护窗口
@@ -1139,7 +1193,7 @@ namespace AutoHideHost
         /// </summary>
         private void OnWarped(object sender, WarpedEventArgs e)
         {
-            if (!Context.IsMainPlayer || !Config.Enabled || !Config.PreventHostFarmWarp)
+            if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle || !Config.PreventHostFarmWarp)
                 return;
 
             // 记录所有传送（调试用）

@@ -6,5 +6,9 @@
   "AutoHideDaily.name": "每天早上隐藏房主",
   "AutoHideDaily.tooltip": "新的一天开始时，将房主移回挂机位置。",
   "InstantSleepWhenReady.name": "朋友都上床后自动睡觉",
-  "InstantSleepWhenReady.tooltip": "至少有一位朋友在线，且所有在线朋友都上床后，房主会自动上床。"
+  "InstantSleepWhenReady.tooltip": "至少有一位朋友在线，且所有在线朋友都上床后，房主会自动上床。",
+  "OnlyWhenIdle.name": "仅空闲时自动挂机",
+  "OnlyWhenIdle.tooltip": "有操作时暂停挂机，空闲时原地挂机。此模式会跳过进农场和每天早上的自动隐藏。",
+  "IdleMinutes.name": "空闲等待时间（分钟）",
+  "IdleMinutes.tooltip": "游戏窗口连续多久没有操作才开始挂机。默认 10 分钟。"
 }

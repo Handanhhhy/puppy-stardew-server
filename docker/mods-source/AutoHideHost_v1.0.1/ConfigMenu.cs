@@ -25,7 +25,7 @@ namespace AutoHideHost
                 var defaults = new ModConfig();
                 current.Enabled = defaults.Enabled;
                 current.OnlyWhenIdle = defaults.OnlyWhenIdle;
-                current.IdleMinutes = defaults.IdleMinutes;
+                current.IdleGameMinutes = defaults.IdleGameMinutes;
                 current.AutoHideOnLoad = defaults.AutoHideOnLoad;
                 current.AutoHideDaily = defaults.AutoHideDaily;
                 current.InstantSleepWhenReady = defaults.InstantSleepWhenReady;
@@ -40,9 +40,9 @@ namespace AutoHideHost
             menu.Register(mod, Reset, save);
             Add(nameof(ModConfig.Enabled), c => c.Enabled, (c, value) => c.Enabled = value);
             Add(nameof(ModConfig.OnlyWhenIdle), c => c.OnlyWhenIdle, (c, value) => c.OnlyWhenIdle = value);
-            menu.AddNumberOption(mod, () => config().IdleMinutes, value => config().IdleMinutes = value,
-                () => translate("IdleMinutes.name"), () => translate("IdleMinutes.tooltip"),
-                min: 1, max: 120, interval: 1, fieldId: nameof(ModConfig.IdleMinutes));
+            menu.AddNumberOption(mod, () => config().IdleGameMinutes, value => config().IdleGameMinutes = value,
+                () => translate("IdleGameMinutes.name"), () => translate("IdleGameMinutes.tooltip"),
+                min: 10, max: 240, interval: 10, fieldId: nameof(ModConfig.IdleGameMinutes));
             Add(nameof(ModConfig.AutoHideOnLoad), c => c.AutoHideOnLoad, (c, value) => c.AutoHideOnLoad = value);
             Add(nameof(ModConfig.AutoHideDaily), c => c.AutoHideDaily, (c, value) => c.AutoHideDaily = value);
             Add(nameof(ModConfig.InstantSleepWhenReady), c => c.InstantSleepWhenReady, (c, value) => c.InstantSleepWhenReady = value);

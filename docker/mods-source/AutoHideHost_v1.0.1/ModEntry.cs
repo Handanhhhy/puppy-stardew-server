@@ -17,8 +17,10 @@ namespace AutoHideHost
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly IdleTimer idleTimer = new IdleTimer();
         private readonly HashSet<SButton> heldButtons = new HashSet<SButton>();
+        private string lastActivitySource = "Save loaded";
+        private string lastSleepStatus;
         private bool AutomationActive => Config.Enabled && (!Config.OnlyWhenIdle
-            || idleTimer.IsIdle(clock.Elapsed, Config.IdleMinutes));
+            || isSleepInProgress || idleTimer.IsIdle(Game1.timeOfDay, Config.IdleGameMinutes));
 
         private bool isHostHidden = false;
         private bool hasTriggeredSleep = false;
@@ -46,8 +48,8 @@ namespace AutoHideHost
         public override void Entry(IModHelper helper)
         {
             this.Config = helper.ReadConfig<ModConfig>();
-            this.Monitor.Log($"AutoHideHost v{this.ModManifest.Version} 已加载", LogLevel.Info);
-            this.Monitor.Log($"配置: 隐藏={Config.HideMethod}, 暂停={Config.PauseWhenEmpty}, 即时睡眠={Config.InstantSleepWhenReady}", LogLevel.Info);
+            this.Monitor.Log($"Loaded AutoHideHost v{this.ModManifest.Version}", LogLevel.Info);
+            this.Monitor.Log($"Configuration: hide method={Config.HideMethod}, pause when empty={Config.PauseWhenEmpty}, sleep when ready={Config.InstantSleepWhenReady}", LogLevel.Info);
 
             helper.Events.GameLoop.GameLaunched += OnGameLaunched;
             helper.Events.GameLoop.SaveLoaded += OnSaveLoaded;
@@ -62,29 +64,30 @@ namespace AutoHideHost
 
             helper.Events.Input.ButtonPressed += (_, e) =>
             {
-                if (TrackInput())
+                if (TrackInput("Button pressed"))
                     heldButtons.Add(e.Button);
             };
             helper.Events.Input.ButtonReleased += (_, e) =>
             {
                 heldButtons.Remove(e.Button);
-                TrackInput();
+                TrackInput("Button released");
             };
             helper.Events.Input.CursorMoved += (_, e) =>
             {
                 if (e.OldPosition.ScreenPixels != e.NewPosition.ScreenPixels)
-                    TrackInput();
+                    TrackInput("Cursor moved");
             };
-            helper.Events.Input.MouseWheelScrolled += (_, e) => TrackInput();
+            helper.Events.Input.MouseWheelScrolled += (_, e) => TrackInput("Mouse wheel scrolled");
             RegisterCommands();
         }
 
-        private bool TrackInput()
+        private bool TrackInput(string source)
         {
             if (!Context.IsWorldReady || !Context.IsMainPlayer || !Game1.game1.IsActive)
                 return false;
 
-            idleTimer.RecordActivity(clock.Elapsed);
+            lastActivitySource = source;
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
             return true;
         }
 
@@ -101,7 +104,9 @@ namespace AutoHideHost
         private void OnSaveLoaded(object sender, SaveLoadedEventArgs e)
         {
             heldButtons.Clear();
-            idleTimer.RecordActivity(clock.Elapsed);
+            lastActivitySource = "Save loaded";
+            lastSleepStatus = null;
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
             if (!Context.IsMainPlayer || !Config.Enabled || Config.OnlyWhenIdle)
                 return;
 
@@ -109,12 +114,12 @@ namespace AutoHideHost
             needToCheckAlwaysOnServer = true;
             alwaysOnServerCheckTicks = 0;
             alwaysOnServerChecked = false;
-            this.Monitor.Log("存档已加载，3秒后检查 Always On Server 状态", LogLevel.Info);
+            this.Monitor.Log("Save loaded. Checking Always On Server in 3 seconds.", LogLevel.Info);
 
             if (Config.AutoHideOnLoad)
             {
                 HideHost();
-                this.Monitor.Log("房主自动隐藏", LogLevel.Info);
+                this.Monitor.Log("Host automatically hidden.", LogLevel.Info);
             }
         }
 
@@ -122,6 +127,8 @@ namespace AutoHideHost
         {
             if (!Context.IsMainPlayer)
                 return;
+            idleTimer.RecordActivity(clock.Elapsed, Game1.timeOfDay);
+            lastActivitySource = "New day";
             hasTriggeredSleep = false;
             isSleepInProgress = false;
             handledReadyCheck = false;  // v1.4.0: 重置ReadyCheck标志
@@ -139,11 +146,11 @@ namespace AutoHideHost
             if (Config.PreventHostFarmWarp)
             {
                 guardWindowEnd = DateTime.Now.AddSeconds(Config.PeerConnectGuardSeconds);
-                this.Monitor.Log($"[守护窗口] 新的一天开始，启动{Config.PeerConnectGuardSeconds}秒守护窗口", LogLevel.Info);
-                LogDebug($"[守护窗口] 窗口结束时间: {guardWindowEnd:HH:mm:ss}");
+                this.Monitor.Log($"Starting a {Config.PeerConnectGuardSeconds}-second warp guard for the new day.", LogLevel.Info);
+                LogDebug($"Warp guard ends at {guardWindowEnd:HH:mm:ss}");
             }
 
-            LogDebug("新的一天，房主重新隐藏");
+            LogDebug("Host hidden again for the new day.");
         }
 
         /// <summary>
@@ -164,21 +171,21 @@ namespace AutoHideHost
                 return;
 
             string menuType = e.NewMenu.GetType().Name;
-            this.Monitor.Log($"菜单变化: {e.OldMenu?.GetType().Name ?? "null"} → {menuType}", LogLevel.Debug);
+            this.Monitor.Log($"Menu changed from {e.OldMenu?.GetType().Name ?? "null"} to {menuType}", LogLevel.Debug);
 
             // 1. ShippingMenu（结算菜单）
             if (e.NewMenu is StardewValley.Menus.ShippingMenu shippingMenu)
             {
-                this.Monitor.Log("检测到ShippingMenu，自动点击OK", LogLevel.Info);
+                this.Monitor.Log("Shipping menu opened. Confirming it automatically.", LogLevel.Info);
                 try
                 {
                     // 使用反射调用okClicked方法
                     this.Helper.Reflection.GetMethod(shippingMenu, "okClicked").Invoke();
-                    this.Monitor.Log("✓ ShippingMenu已自动关闭", LogLevel.Info);
+                    this.Monitor.Log("Shipping menu closed automatically.", LogLevel.Info);
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"关闭ShippingMenu失败: {ex.Message}", LogLevel.Error);
+                    this.Monitor.Log($"Failed to close the shipping menu: {ex.Message}", LogLevel.Error);
                 }
                 return;
             }
@@ -190,7 +197,7 @@ namespace AutoHideHost
             // 房主是隐藏的，玩家看不到这个菜单，游戏会正常继续
             if (e.NewMenu is StardewValley.Menus.LevelUpMenu levelUpMenu)
             {
-                this.Monitor.Log("检测到LevelUpMenu，保持显示（不自动处理以避免技能自动升级）", LogLevel.Info);
+                this.Monitor.Log("Leaving the level-up menu open for the player to choose.", LogLevel.Info);
                 return;  // 不做任何处理，让菜单自然存在
             }
 
@@ -206,7 +213,7 @@ namespace AutoHideHost
                     string dialogueText = dialogue?.getCurrentDialogue() ?? "";
 
                     // 记录所有 DialogueBox 内容以便调试
-                    this.Monitor.Log($"DialogueBox 内容: {dialogueText.Substring(0, Math.Min(100, dialogueText.Length))}", LogLevel.Debug);
+                    this.Monitor.Log($"Dialogue text: {dialogueText.Substring(0, Math.Min(100, dialogueText.Length))}", LogLevel.Debug);
 
                     // 检测是否是任务通知（包含特定关键词）
                     if (dialogueText.Contains("Accept Quest") ||
@@ -216,41 +223,41 @@ namespace AutoHideHost
                         dialogueText.Contains("250g") ||
                         dialogueText.Contains("MISSING"))
                     {
-                        this.Monitor.Log($"检测到任务通知对话框，自动拒绝", LogLevel.Info);
+                        this.Monitor.Log($"Quest notification detected. Declining the quest.", LogLevel.Info);
 
                         // 按ESC键关闭对话框（拒绝任务）
                         dialogueBox.receiveKeyPress(Microsoft.Xna.Framework.Input.Keys.Escape);
                         Game1.activeClickableMenu = null;
 
-                        this.Monitor.Log("✓ 任务通知已自动关闭（拒绝）", LogLevel.Info);
+                        this.Monitor.Log("Quest notification dismissed.", LogLevel.Info);
                         return;
                     }
 
                     // 如果不是任务通知，也自动关闭（避免阻塞游戏流程）
-                    this.Monitor.Log("检测到非任务通知的DialogueBox，自动关闭", LogLevel.Info);
+                    this.Monitor.Log("Closing a non-quest dialogue box.", LogLevel.Info);
                     dialogueBox.receiveKeyPress(Microsoft.Xna.Framework.Input.Keys.Escape);
                     Game1.activeClickableMenu = null;
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"处理DialogueBox失败: {ex.Message}", LogLevel.Debug);
+                    this.Monitor.Log($"Failed to handle the dialogue box: {ex.Message}", LogLevel.Debug);
                 }
             }
 
             // 4. LetterViewerMenu（信件查看菜单）- 自动关闭以避免阻塞睡眠
             if (e.NewMenu is StardewValley.Menus.LetterViewerMenu letterMenu)
             {
-                this.Monitor.Log("检测到LetterViewerMenu（信件菜单），自动关闭", LogLevel.Info);
+                this.Monitor.Log("Closing the letter viewer.", LogLevel.Info);
                 try
                 {
                     // 按ESC键关闭信件菜单
                     letterMenu.receiveKeyPress(Microsoft.Xna.Framework.Input.Keys.Escape);
                     Game1.activeClickableMenu = null;
-                    this.Monitor.Log("✓ LetterViewerMenu已自动关闭", LogLevel.Info);
+                    this.Monitor.Log("Letter viewer closed automatically.", LogLevel.Info);
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"关闭LetterViewerMenu失败: {ex.Message}", LogLevel.Error);
+                    this.Monitor.Log($"Failed to close the letter viewer: {ex.Message}", LogLevel.Error);
                 }
                 return;
             }
@@ -264,13 +271,13 @@ namespace AutoHideHost
             if (!Context.IsMainPlayer || !AutomationActive)
                 return;
 
-            this.Monitor.Log($"OnSaving事件触发 - 当前位置: {Game1.player.currentLocation?.Name}", LogLevel.Info);
+            this.Monitor.Log($"Saving. Host location: {Game1.player.currentLocation?.Name}", LogLevel.Info);
             this.Monitor.Log($"lastSleepLocation: {Game1.player.lastSleepLocation.Value}, lastSleepPoint: {Game1.player.lastSleepPoint.Value}", LogLevel.Info);
 
             // v1.3.4: CRITICAL - 如果房主不在FarmHouse，强制设置睡眠位置
             if (Game1.player.currentLocation?.Name != "FarmHouse")
             {
-                this.Monitor.Log($"警告：房主在{Game1.player.currentLocation?.Name}，强制设置睡眠唤醒位置", LogLevel.Warn);
+                this.Monitor.Log($"Host is in {Game1.player.currentLocation?.Name}. Overriding the wake-up location.", LogLevel.Warn);
 
                 int bedX = 9, bedY = 9;
                 int houseUpgradeLevel = Game1.player.HouseUpgradeLevel;
@@ -285,28 +292,28 @@ namespace AutoHideHost
 
                 Game1.player.lastSleepLocation.Value = "FarmHouse";
                 Game1.player.lastSleepPoint.Value = new Point(bedX, bedY);
-                this.Monitor.Log($"✓ 强制设置睡眠唤醒: FarmHouse ({bedX}, {bedY})", LogLevel.Info);
+                this.Monitor.Log($"Wake-up location set to FarmHouse ({bedX}, {bedY})", LogLevel.Info);
             }
 
             // 自动点击ShippingMenu的OK按钮
             if (Game1.activeClickableMenu is StardewValley.Menus.ShippingMenu)
             {
-                this.Monitor.Log("检测到ShippingMenu（结算菜单），自动点击OK", LogLevel.Info);
+                this.Monitor.Log("Shipping menu detected during save. Confirming it automatically.", LogLevel.Info);
                 try
                 {
                     this.Helper.Reflection.GetMethod(Game1.activeClickableMenu, "okClicked").Invoke();
-                    this.Monitor.Log("✓ ShippingMenu已自动关闭", LogLevel.Info);
+                    this.Monitor.Log("Shipping menu closed automatically.", LogLevel.Info);
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"关闭ShippingMenu失败: {ex.Message}", LogLevel.Error);
+                    this.Monitor.Log($"Failed to close the shipping menu: {ex.Message}", LogLevel.Error);
                 }
             }
 
             // ShippingMenu关闭后可能出现DialogueBox
             if (Game1.activeClickableMenu is StardewValley.Menus.DialogueBox)
             {
-                this.Monitor.Log("OnSaving期间检测到DialogueBox，自动点击关闭", LogLevel.Info);
+                this.Monitor.Log("Closing a dialogue box during save.", LogLevel.Info);
                 Game1.activeClickableMenu.receiveLeftClick(10, 10);
             }
         }
@@ -316,6 +323,7 @@ namespace AutoHideHost
             if (!Context.IsWorldReady || !Context.IsMainPlayer)
                 return;
 
+            idleTimer.ObserveClock(clock.Elapsed, Game1.timeOfDay);
             if (Config.OnlyWhenIdle)
             {
                 if (!Game1.game1.IsActive)
@@ -324,13 +332,17 @@ namespace AutoHideHost
                 {
                     heldButtons.RemoveWhere(button => !this.Helper.Input.IsDown(button));
                     if (heldButtons.Count > 0)
-                        idleTimer.RecordActivity(clock.Elapsed);
+                        TrackInput("Button held");
                 }
 
                 // Idle mode leaves the host in place, including when a farmhand joins.
                 needRehide = false;
                 guardWindowEnd = null;
             }
+            if (e.IsMultipleOf(60))
+                LogSleepStatus(false);
+            if (Config.Enabled && Config.InstantSleepWhenReady && e.IsMultipleOf(15))
+                CheckAndAutoSleep();
             if (!AutomationActive)
                 return;
 
@@ -340,11 +352,11 @@ namespace AutoHideHost
                 rehideTicks--;
                 if (rehideTicks == 0)
                 {
-                    this.Monitor.Log($"[守护窗口] 执行重新隐藏", LogLevel.Info);
+                    this.Monitor.Log($"Hiding the host again after a guarded warp.", LogLevel.Info);
                     HideHost();
                     lastRehideTime = DateTime.Now;
                     needRehide = false;
-                    this.Monitor.Log($"[守护窗口] ✓ 房主已重新隐藏", LogLevel.Info);
+                    this.Monitor.Log($"Host hidden again after warp.", LogLevel.Info);
                 }
             }
 
@@ -376,7 +388,7 @@ namespace AutoHideHost
 
                         if (!string.IsNullOrEmpty(readyCheckName) && !handledReadyCheck)
                         {
-                            this.Monitor.Log($"检测到活跃的ReadyCheck: '{readyCheckName}'", LogLevel.Info);
+                            this.Monitor.Log($"Active ready check: '{readyCheckName}'", LogLevel.Info);
 
                             // 直接设置房主为准备状态
                             try
@@ -387,19 +399,19 @@ namespace AutoHideHost
                                 if (setReadyMethod != null)
                                 {
                                     setReadyMethod.Invoke(readyCheckName, true);
-                                    this.Monitor.Log($"✓ 房主已设置为准备状态（SetLocalReady）", LogLevel.Info);
+                                    this.Monitor.Log($"Marked the host ready using SetLocalReady.", LogLevel.Info);
                                     handledReadyCheck = true;
                                 }
                                 else
                                 {
-                                    this.Monitor.Log("未找到SetLocalReady方法，尝试UI点击", LogLevel.Debug);
+                                    this.Monitor.Log("SetLocalReady unavailable. Trying the ready-check dialog.", LogLevel.Debug);
                                     // 回退到UI点击
                                     TryClickReadyCheckDialog();
                                 }
                             }
                             catch (Exception ex)
                             {
-                                this.Monitor.Log($"SetLocalReady失败: {ex.Message}，尝试UI点击", LogLevel.Debug);
+                                this.Monitor.Log($"SetLocalReady failed: {ex.Message}. Trying the ready-check dialog.", LogLevel.Debug);
                                 TryClickReadyCheckDialog();
                             }
                         }
@@ -407,7 +419,7 @@ namespace AutoHideHost
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"ReadyCheck处理出错: {ex.Message}", LogLevel.Trace);
+                    this.Monitor.Log($"Failed to handle the ready check: {ex.Message}", LogLevel.Trace);
                 }
 
                 // 3. 自动跳过可跳过的事件
@@ -429,13 +441,13 @@ namespace AutoHideHost
                         if (inCooldown && isSameEvent)
                         {
                             // 同一个事件且在冷却期内，跳过（防止无限循环）
-                            LogDebug($"[事件跳过冷却] 事件 {currentEventId} 在 {timeSinceLastSkip:F1}秒内已处理，跳过");
+                            LogDebug($"Skipping duplicate event {currentEventId}, handled {timeSinceLastSkip:F1} seconds ago.");
                             return;
                         }
                     }
 
                     // 可以跳过这个事件
-                    this.Monitor.Log($"跳过可跳过的事件: {currentEventId}", LogLevel.Info);
+                    this.Monitor.Log($"Skipping event {currentEventId}", LogLevel.Info);
                     Game1.CurrentEvent.skipEvent();
 
                     // 记录已处理的事件
@@ -451,7 +463,7 @@ namespace AutoHideHost
                 {
                     Game1.player.isInBed.Value = true;
                     Game1.player.timeWentToBed.Value = Game1.timeOfDay;
-                    LogDebug("持续维持房主睡眠状态");
+                    LogDebug("Keeping the host in bed.");
                 }
 
                 // v1.3.5: CRITICAL FIX - 每个tick强制设置睡眠位置
@@ -471,7 +483,7 @@ namespace AutoHideHost
 
                     Game1.player.lastSleepLocation.Value = "FarmHouse";
                     Game1.player.lastSleepPoint.Value = new Point(bedX, bedY);
-                    this.Monitor.Log($"睡眠期间强制修正lastSleepLocation: FarmHouse ({bedX}, {bedY})", LogLevel.Warn);
+                    this.Monitor.Log($"Restored lastSleepLocation to FarmHouse ({bedX}, {bedY}) during sleep.", LogLevel.Warn);
                 }
 
                 return;  // 睡眠期间跳过其他检查
@@ -490,11 +502,6 @@ namespace AutoHideHost
                 return;
             }
 
-            if (e.Ticks % 15 == 0 && Config.InstantSleepWhenReady)
-            {
-                CheckAndAutoSleep();
-            }
-
             if (e.Ticks % 60 == 0)
             {
                 CheckAndAutoPause();
@@ -510,15 +517,15 @@ namespace AutoHideHost
             {
                 case "warp":
                     Game1.warpFarmer(Config.WarpLocation, Config.WarpX, Config.WarpY, false);
-                    LogDebug($"房主已传送至 {Config.WarpLocation} ({Config.WarpX}, {Config.WarpY})");
+                    LogDebug($"Host warped to {Config.WarpLocation} ({Config.WarpX}, {Config.WarpY})");
                     break;
                 case "invisible":
-                    this.Monitor.Log("隐形方式在1.6版本中不可用，使用warp方式", LogLevel.Warn);
+                    this.Monitor.Log("Invisibility is unavailable in game version 1.6. Using warp instead.", LogLevel.Warn);
                     Game1.warpFarmer("Desert", 0, 0, false);
                     break;
                 case "offmap":
                     Game1.player.Position = new Vector2(-999999, -999999);
-                    LogDebug("房主已移动到地图外");
+                    LogDebug("Moved the host off the map.");
                     break;
                 default:
                     Game1.warpFarmer("Desert", 0, 0, false);
@@ -545,13 +552,13 @@ namespace AutoHideHost
             if (shouldPause && !Game1.paused)
             {
                 Game1.paused = true;
-                this.Monitor.Log("服务器无玩家在线，已自动暂停", LogLevel.Info);
+                this.Monitor.Log("No farmhands online. Server paused automatically.", LogLevel.Info);
             }
             else if (!shouldPause && Game1.paused)
             {
                 Game1.paused = false;
                 hasTriggeredSleep = false;
-                this.Monitor.Log($"检测到 {onlineFarmhands} 名玩家在线，已自动恢复", LogLevel.Info);
+                this.Monitor.Log($"Resumed automatically with {onlineFarmhands} farmhands online.", LogLevel.Info);
             }
             */
         }
@@ -565,13 +572,13 @@ namespace AutoHideHost
             if (!Context.IsMainPlayer || !Config.InstantSleepWhenReady)
                 return;
 
-            if (!Context.IsWorldReady || hasTriggeredSleep || needToSleep)
+            if (!Context.IsWorldReady || hasTriggeredSleep || needToSleep || isSleepInProgress || !Context.IsPlayerFree)
                 return;
 
             // 跳过菜单检查
             if (Game1.activeClickableMenu != null)
             {
-                LogDebug($"[睡眠检查] 跳过 - 有活动菜单: {Game1.activeClickableMenu.GetType().Name}");
+                LogDebug($"Skipping sleep check while menu {Game1.activeClickableMenu.GetType().Name} is open.");
                 return;
             }
 
@@ -579,31 +586,25 @@ namespace AutoHideHost
                 .Where(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID)
                 .ToList();
 
-            if (onlineFarmhands.Count == 0)
-                return;
 
             try
             {
                 // 检查所有玩家是否真正上床睡觉
-                bool allFarmhandsInBed = onlineFarmhands.All(farmer =>
-                    farmer.isInBed.Value && farmer.timeWentToBed.Value > 0);
-
-                if (!allFarmhandsInBed)
+                int ready = onlineFarmhands.Count(IsReadyForBed);
+                if (!idleTimer.ShouldSleep(clock.Elapsed, Game1.timeOfDay, Config.IdleGameMinutes,
+                    onlineFarmhands.Count, ready, Config.OnlyWhenIdle))
                     return;
 
-                // 所有玩家都在床上了，触发睡眠
-                this.Monitor.Log($"检测到所有 {onlineFarmhands.Count} 名玩家已上床，准备让主机睡觉", LogLevel.Info);
-
-                // v1.2.2: 使用Always On Server的方法
-                GoToBed();
+                this.Monitor.Log($"Automatic bedtime at game time {Game1.timeOfDay}, farmhands in bed: {ready}/{onlineFarmhands.Count}", LogLevel.Info);
+                GoToBed(onlineFarmhands.Count == 0);
 
                 hasTriggeredSleep = true;
-                this.Monitor.Log("✓ 主机已进入睡眠流程", LogLevel.Info);
+                this.Monitor.Log("Host entered the sleep sequence.", LogLevel.Info);
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"触发睡眠时出错: {ex.Message}", LogLevel.Error);
-                this.Monitor.Log($"堆栈: {ex.StackTrace}", LogLevel.Debug);
+                this.Monitor.Log($"Failed to start sleep: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"Stack trace: {ex.StackTrace}", LogLevel.Debug);
             }
         }
 
@@ -611,7 +612,7 @@ namespace AutoHideHost
         /// v1.3.2: 修复Desert唤醒问题 - 确保房主在FarmHouse醒来
         /// 关键：设置lastSleepLocation和lastSleepPoint确保正确唤醒
         /// </summary>
-        private void GoToBed()
+        private void GoToBed(bool solo)
         {
             try
             {
@@ -635,10 +636,11 @@ namespace AutoHideHost
                     bedY = 13;
                 }
 
-                this.Monitor.Log($"传送主机到FarmHouse床上 ({bedX}, {bedY})", LogLevel.Info);
+                this.Monitor.Log($"Warping the host to the farmhouse bed at ({bedX}, {bedY})", LogLevel.Info);
 
                 // 预先标记事件
-                PreventSleepEvents();
+                if (!solo)
+                    PreventSleepEvents();
 
                 // 设置睡眠进行标志
                 isSleepInProgress = true;
@@ -655,15 +657,15 @@ namespace AutoHideHost
                 Game1.player.lastSleepLocation.Value = "FarmHouse";
                 Game1.player.lastSleepPoint.Value = new Point(bedX, bedY);
 
-                this.Monitor.Log($"✓ startSleep()已调用", LogLevel.Info);
-                this.Monitor.Log($"✓ 设置睡眠唤醒位置: FarmHouse ({bedX}, {bedY})", LogLevel.Info);
+                this.Monitor.Log($"Called startSleep().", LogLevel.Info);
+                this.Monitor.Log($"Wake-up location set to FarmHouse ({bedX}, {bedY})", LogLevel.Info);
 
                 Game1.displayHUD = true;
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"GoToBed出错: {ex.Message}", LogLevel.Error);
-                this.Monitor.Log($"堆栈: {ex.StackTrace}", LogLevel.Error);
+                this.Monitor.Log($"GoToBed failed: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"Stack trace: {ex.StackTrace}", LogLevel.Error);
             }
         }
 
@@ -678,7 +680,7 @@ namespace AutoHideHost
                 if (!Game1.player.eventsSeen.Contains("60367"))
                 {
                     Game1.player.eventsSeen.Add("60367");
-                    this.Monitor.Log("已预防地震事件 (60367)", LogLevel.Info);
+                    this.Monitor.Log("Marked earthquake event 60367 as seen.", LogLevel.Info);
                 }
 
                 // 其他常见睡眠事件ID列表
@@ -697,15 +699,15 @@ namespace AutoHideHost
                     if (!Game1.player.eventsSeen.Contains(eventId))
                     {
                         Game1.player.eventsSeen.Add(eventId);
-                        this.Monitor.Log($"已预防睡眠事件 ({eventId})", LogLevel.Debug);
+                        this.Monitor.Log($"Marked sleep event {eventId} as seen.", LogLevel.Debug);
                     }
                 }
 
-                this.Monitor.Log("✓ 特殊事件预防完成", LogLevel.Info);
+                this.Monitor.Log("Finished marking sleep events as seen.", LogLevel.Info);
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"PreventSleepEvents出错: {ex.Message}", LogLevel.Warn);
+                this.Monitor.Log($"PreventSleepEvents failed: {ex.Message}", LogLevel.Warn);
             }
         }
 
@@ -718,12 +720,12 @@ namespace AutoHideHost
             {
                 // 获取房主的homeLocation
                 string homeLocationName = Game1.player.homeLocation.Value;
-                this.Monitor.Log($"房主的homeLocation: {homeLocationName}", LogLevel.Info);
+                this.Monitor.Log($"Host home location: {homeLocationName}", LogLevel.Info);
 
                 // 获取床的坐标（根据房屋升级等级）
                 int bedX, bedY;
                 int houseUpgradeLevel = Game1.player.HouseUpgradeLevel;
-                this.Monitor.Log($"房屋升级等级: {houseUpgradeLevel}", LogLevel.Info);
+                this.Monitor.Log($"House upgrade level: {houseUpgradeLevel}", LogLevel.Info);
 
                 if (houseUpgradeLevel == 0)
                 {
@@ -743,12 +745,12 @@ namespace AutoHideHost
 
                 // 不传送房主，只设置床的位置信息
                 // 这样可以避免传送导致的黑屏延迟
-                this.Monitor.Log($"设置床位置: {homeLocationName} ({bedX}, {bedY})", LogLevel.Info);
+                this.Monitor.Log($"Bed location set to {homeLocationName} ({bedX}, {bedY})", LogLevel.Info);
                 Game1.player.mostRecentBed = new Microsoft.Xna.Framework.Vector2(bedX * 64, bedY * 64);
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"PrepareToBed出错: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"PrepareToBed failed: {ex.Message}", LogLevel.Error);
             }
         }
 
@@ -761,7 +763,7 @@ namespace AutoHideHost
         {
             try
             {
-                this.Monitor.Log("=== v1.1.5: 开始新的睡眠方案 ===", LogLevel.Info);
+                this.Monitor.Log("Starting the v1.1.5 sleep sequence.", LogLevel.Info);
 
                 // 获取房主的homeLocation和床坐标
                 string homeLocationName = Game1.player.homeLocation.Value;
@@ -784,7 +786,7 @@ namespace AutoHideHost
                     bedY = 13;
                 }
 
-                this.Monitor.Log($"房屋等级 {houseUpgradeLevel}, 床坐标: ({bedX}, {bedY})", LogLevel.Info);
+                this.Monitor.Log($"House upgrade level {houseUpgradeLevel}, bed tile ({bedX}, {bedY})", LogLevel.Info);
 
                 // CRITICAL FIX: 预先标记所有常见特殊事件为"已看过"，避免地震等事件干扰
                 PreventSleepEvents();
@@ -792,12 +794,12 @@ namespace AutoHideHost
                 // 关闭所有活动菜单
                 if (Game1.activeClickableMenu != null)
                 {
-                    this.Monitor.Log($"关闭菜单: {Game1.activeClickableMenu.GetType().Name}", LogLevel.Debug);
+                    this.Monitor.Log($"Closing menu {Game1.activeClickableMenu.GetType().Name}", LogLevel.Debug);
                     Game1.activeClickableMenu = null;
                 }
 
                 // 第一步：将房主传送到FarmHouse的床旁边（不是床上，而是床前）
-                this.Monitor.Log($"传送房主从 {Game1.currentLocation.Name} 到 {homeLocationName}", LogLevel.Info);
+                this.Monitor.Log($"Warping the host from {Game1.currentLocation.Name} to {homeLocationName}", LogLevel.Info);
                 Game1.warpFarmer(homeLocationName, bedX, bedY, false);
 
                 // 传送后立即在下一个tick尝试查找床对象并模拟点击
@@ -806,7 +808,7 @@ namespace AutoHideHost
                 {
                     try
                     {
-                        this.Monitor.Log("传送完成，开始查找床对象...", LogLevel.Debug);
+                        this.Monitor.Log("Warp complete. Looking for the bed.", LogLevel.Debug);
 
                         var farmHouse = Game1.currentLocation as StardewValley.Locations.FarmHouse;
                         if (farmHouse != null)
@@ -819,7 +821,7 @@ namespace AutoHideHost
 
                             if (bed != null)
                             {
-                                this.Monitor.Log($"找到床对象: {bed.GetType().Name} at ({bedX}, {bedY})", LogLevel.Info);
+                                this.Monitor.Log($"Found {bed.GetType().Name} at ({bedX}, {bedY})", LogLevel.Info);
 
                                 // 模拟点击床
                                 var bedFurniture = bed as StardewValley.Objects.BedFurniture;
@@ -827,25 +829,25 @@ namespace AutoHideHost
                                 {
                                     // 调用床的checkForAction方法，模拟玩家点击床
                                     bool clicked = bedFurniture.checkForAction(Game1.player, false);
-                                    this.Monitor.Log($"模拟点击床: {clicked}", LogLevel.Info);
+                                    this.Monitor.Log($"Bed interaction returned {clicked}", LogLevel.Info);
                                 }
                             }
                             else
                             {
-                                this.Monitor.Log($"× 未找到床对象 at ({bedX}, {bedY})", LogLevel.Warn);
-                                this.Monitor.Log($"FarmHouse家具数量: {farmHouse.furniture.Count}", LogLevel.Debug);
+                                this.Monitor.Log($"No bed found at ({bedX}, {bedY})", LogLevel.Warn);
+                                this.Monitor.Log($"Farmhouse furniture count: {farmHouse.furniture.Count}", LogLevel.Debug);
 
                                 // 备用方案：直接设置睡眠状态
                                 Game1.player.isInBed.Value = true;
                                 Game1.player.timeWentToBed.Value = Game1.timeOfDay;
                                 Game1.player.lastSleepLocation.Value = homeLocationName;
                                 Game1.player.lastSleepPoint.Value = new Microsoft.Xna.Framework.Point(bedX, bedY);
-                                this.Monitor.Log("使用备用方案：直接设置睡眠状态", LogLevel.Warn);
+                                this.Monitor.Log("Falling back to setting sleep state directly.", LogLevel.Warn);
                             }
                         }
                         else
                         {
-                            this.Monitor.Log("× 当前位置不是FarmHouse", LogLevel.Error);
+                            this.Monitor.Log("The current location is not a farmhouse.", LogLevel.Error);
                         }
 
                         // 设置睡眠进行标志
@@ -856,8 +858,8 @@ namespace AutoHideHost
                     }
                     catch (Exception ex)
                     {
-                        this.Monitor.Log($"HandleAfterWarp出错: {ex.Message}", LogLevel.Error);
-                        this.Monitor.Log($"堆栈: {ex.StackTrace}", LogLevel.Error);
+                        this.Monitor.Log($"HandleAfterWarp failed: {ex.Message}", LogLevel.Error);
+                        this.Monitor.Log($"Stack trace: {ex.StackTrace}", LogLevel.Error);
                         this.Helper.Events.GameLoop.UpdateTicked -= HandleAfterWarp;
                     }
                 }
@@ -865,12 +867,12 @@ namespace AutoHideHost
                 // 订阅一次性事件，在下一个tick执行
                 this.Helper.Events.GameLoop.UpdateTicked += HandleAfterWarp;
 
-                this.Monitor.Log("✓ 传送已触发，等待下一个tick执行点击床逻辑...", LogLevel.Info);
+                this.Monitor.Log("Warp started. Waiting until the next tick to interact with the bed.", LogLevel.Info);
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"ExecuteSleep出错: {ex.Message}", LogLevel.Error);
-                this.Monitor.Log($"堆栈: {ex.StackTrace}", LogLevel.Error);
+                this.Monitor.Log($"ExecuteSleep failed: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"Stack trace: {ex.StackTrace}", LogLevel.Error);
             }
         }
 
@@ -881,45 +883,45 @@ namespace AutoHideHost
             Game1.warpFarmer("Farm", 64, 15, false);
             Game1.player.temporarilyInvincible = false;
             isHostHidden = false;
-            this.Monitor.Log("房主已显示在农场", LogLevel.Debug);
+            this.Monitor.Log("Host is visible on the farm.", LogLevel.Debug);
         }
 
         private void RegisterCommands()
         {
-            this.Helper.ConsoleCommands.Add("hidehost", "立即隐藏房主", OnCommand_HideHost);
-            this.Helper.ConsoleCommands.Add("showhost", "显示房主", OnCommand_ShowHost);
-            this.Helper.ConsoleCommands.Add("togglehost", "切换房主可见性", OnCommand_ToggleHost);
-            this.Helper.ConsoleCommands.Add("autohide_status", "显示模组状态", OnCommand_Status);
-            this.Helper.ConsoleCommands.Add("autohide_reload", "重新加载配置", OnCommand_Reload);
+            this.Helper.ConsoleCommands.Add("hidehost", "Hide the host immediately.", OnCommand_HideHost);
+            this.Helper.ConsoleCommands.Add("showhost", "Show the host.", OnCommand_ShowHost);
+            this.Helper.ConsoleCommands.Add("togglehost", "Toggle host visibility.", OnCommand_ToggleHost);
+            this.Helper.ConsoleCommands.Add("autohide_status", "Show mod status.", OnCommand_Status);
+            this.Helper.ConsoleCommands.Add("autohide_reload", "Reload configuration.", OnCommand_Reload);
         }
 
         private void OnCommand_HideHost(string command, string[] args)
         {
             if (!Context.IsMainPlayer)
             {
-                this.Monitor.Log("只有房主可以执行此命令", LogLevel.Error);
+                this.Monitor.Log("Only the host can run this command.", LogLevel.Error);
                 return;
             }
             HideHost();
-            this.Monitor.Log("房主已隐藏", LogLevel.Info);
+            this.Monitor.Log("Host hidden.", LogLevel.Info);
         }
 
         private void OnCommand_ShowHost(string command, string[] args)
         {
             if (!Context.IsMainPlayer)
             {
-                this.Monitor.Log("只有房主可以执行此命令", LogLevel.Error);
+                this.Monitor.Log("Only the host can run this command.", LogLevel.Error);
                 return;
             }
             ShowHost();
-            this.Monitor.Log("房主已显示", LogLevel.Info);
+            this.Monitor.Log("Host visible.", LogLevel.Info);
         }
 
         private void OnCommand_ToggleHost(string command, string[] args)
         {
             if (!Context.IsMainPlayer)
             {
-                this.Monitor.Log("只有房主可以执行此命令", LogLevel.Error);
+                this.Monitor.Log("Only the host can run this command.", LogLevel.Error);
                 return;
             }
             if (isHostHidden)
@@ -928,31 +930,49 @@ namespace AutoHideHost
                 HideHost();
         }
 
+        private static bool IsReadyForBed(Farmer farmer) =>
+            farmer.isInBed.Value && farmer.timeWentToBed.Value > 0;
+
+        private void LogSleepStatus(bool force)
+        {
+            var friends = Game1.getOnlineFarmers().Where(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID).ToList();
+            int ready = friends.Count(IsReadyForBed);
+            string menu = Game1.activeClickableMenu?.GetType().Name ?? "none";
+            string state = $"Automation active={AutomationActive}, auto-sleep enabled={Config.InstantSleepWhenReady}, farmhands in bed={ready}/{friends.Count}, host menu={menu}, sleep triggered={hasTriggeredSleep}";
+            if (force || state != lastSleepStatus)
+            {
+                lastSleepStatus = state;
+                int seconds = (int)idleTimer.Elapsed(clock.Elapsed).TotalSeconds;
+                this.Monitor.Log($"Sleep diagnostics: {state}. Idle for {idleTimer.GameMinutesIdle(Game1.timeOfDay)} in-game minutes / {seconds} real seconds, threshold={Config.IdleGameMinutes} in-game minutes, last activity={lastActivitySource}", LogLevel.Info);
+            }
+        }
+
         private void OnCommand_Status(string command, string[] args)
         {
-            this.Monitor.Log("=== AutoHideHost 模组状态 ===", LogLevel.Info);
-            this.Monitor.Log($"模组版本: {this.ModManifest.Version}", LogLevel.Info);
-            this.Monitor.Log($"启用状态: {Config.Enabled}", LogLevel.Info);
-            this.Monitor.Log($"仅空闲时挂机: {Config.OnlyWhenIdle}，等待分钟: {Config.IdleMinutes}，当前挂机: {Context.IsWorldReady && AutomationActive}", LogLevel.Info);
-            this.Monitor.Log($"房主隐藏: {isHostHidden}", LogLevel.Info);
+            this.Monitor.Log("=== AutoHideHost status ===", LogLevel.Info);
+            this.Monitor.Log($"Mod version: {this.ModManifest.Version}", LogLevel.Info);
+            this.Monitor.Log($"Enabled: {Config.Enabled}", LogLevel.Info);
+            this.Monitor.Log($"Idle-only mode: {Config.OnlyWhenIdle}, timeout (in-game minutes): {Config.IdleGameMinutes}, automation active: {Context.IsWorldReady && AutomationActive}", LogLevel.Info);
+            this.Monitor.Log($"Host hidden: {isHostHidden}", LogLevel.Info);
             if (Context.IsWorldReady)
             {
+                LogSleepStatus(true);
                 // 修复：显示真实在线玩家数
                 int onlinePlayers = Game1.getOnlineFarmers()
                     .Count(f => f.UniqueMultiplayerID != Game1.player.UniqueMultiplayerID);
                 int totalCabins = Game1.otherFarmers.Count();
-                this.Monitor.Log($"在线玩家数: {onlinePlayers} (总小屋: {totalCabins})", LogLevel.Info);
-                this.Monitor.Log($"游戏暂停: {Game1.paused}", LogLevel.Info);
+                this.Monitor.Log($"Online farmhands: {onlinePlayers} (total cabins: {totalCabins})", LogLevel.Info);
+                this.Monitor.Log($"Game paused: {Game1.paused}", LogLevel.Info);
             }
-            this.Monitor.Log($"隐藏方式: {Config.HideMethod}", LogLevel.Info);
-            this.Monitor.Log($"自动暂停: {Config.PauseWhenEmpty}", LogLevel.Info);
-            this.Monitor.Log($"即时睡眠: {Config.InstantSleepWhenReady}", LogLevel.Info);
+            this.Monitor.Log($"Hide method: {Config.HideMethod}", LogLevel.Info);
+            this.Monitor.Log($"Pause when empty: {Config.PauseWhenEmpty}", LogLevel.Info);
+            this.Monitor.Log($"Sleep when farmhands are ready: {Config.InstantSleepWhenReady}", LogLevel.Info);
         }
 
         private void OnCommand_Reload(string command, string[] args)
         {
             this.Config = this.Helper.ReadConfig<ModConfig>();
-            this.Monitor.Log("配置文件已重新加载", LogLevel.Info);
+            this.Monitor.Log("Configuration reloaded.", LogLevel.Info);
             OnCommand_Status(command, args);
         }
 
@@ -993,7 +1013,7 @@ namespace AutoHideHost
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"获取ReadyCheck名称失败: {ex.Message}", LogLevel.Trace);
+                this.Monitor.Log($"Failed to get the ready-check name: {ex.Message}", LogLevel.Trace);
                 return null;
             }
         }
@@ -1022,19 +1042,19 @@ namespace AutoHideHost
                         button.bounds.Center.X,
                         button.bounds.Center.Y,
                         true);
-                    this.Monitor.Log("✓ ReadyCheckDialog已通过反射点击", LogLevel.Info);
+                    this.Monitor.Log("Activated the ready-check dialog using reflection.", LogLevel.Info);
                     handledReadyCheck = true;
                     return;
                 }
 
                 // 最后的回退：使用估算的坐标
                 Game1.activeClickableMenu.receiveLeftClick(640, 460, true);
-                this.Monitor.Log("✓ ReadyCheckDialog已通过坐标点击（回退方案）", LogLevel.Info);
+                this.Monitor.Log("Activated the ready-check dialog using fallback coordinates.", LogLevel.Info);
                 handledReadyCheck = true;
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"点击ReadyCheckDialog失败: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"Failed to activate the ready-check dialog: {ex.Message}", LogLevel.Error);
             }
         }
 
@@ -1048,7 +1068,7 @@ namespace AutoHideHost
                 // 检查是否是服务器模式
                 if (!Game1.IsServer)
                 {
-                    this.Monitor.Log("当前不是服务器模式，跳过 Always On Server 检查", LogLevel.Debug);
+                    this.Monitor.Log("Skipping Always On Server check outside server mode.", LogLevel.Debug);
                     return;
                 }
 
@@ -1056,12 +1076,12 @@ namespace AutoHideHost
                 var alwaysOnServerMod = this.Helper.ModRegistry.Get("mikko.Always_On_Server");
                 if (alwaysOnServerMod == null)
                 {
-                    this.Monitor.Log("未检测到 Always On Server 模组", LogLevel.Warn);
+                    this.Monitor.Log("Always On Server was not detected.", LogLevel.Warn);
                     return;
                 }
 
-                this.Monitor.Log("检测到 Always On Server 模组已加载", LogLevel.Info);
-                this.Monitor.Log("尝试自动启用 Always On Server 的 Server Mode...", LogLevel.Info);
+                this.Monitor.Log("Always On Server is loaded.", LogLevel.Info);
+                this.Monitor.Log("Trying to enable server mode in Always On Server.", LogLevel.Info);
 
                 // 方法1: 尝试通过反射直接设置 IsEnabled 字段
                 bool enabledViaReflection = false;
@@ -1091,7 +1111,7 @@ namespace AutoHideHost
                                     if (isEnabledField != null)
                                     {
                                         isEnabledField.SetValue(true);
-                                        this.Monitor.Log("✓ 已通过反射启用 Always On Server", LogLevel.Info);
+                                        this.Monitor.Log("Enabled Always On Server using reflection.", LogLevel.Info);
 
                                         // 添加聊天消息
                                         if (Game1.chatBox != null)
@@ -1108,13 +1128,13 @@ namespace AutoHideHost
                 }
                 catch (Exception ex)
                 {
-                    this.Monitor.Log($"反射方法失败: {ex.Message}", LogLevel.Debug);
+                    this.Monitor.Log($"Reflection failed: {ex.Message}", LogLevel.Debug);
                 }
 
                 // 方法2: 如果反射失败，尝试模拟按键 F9
                 if (!enabledViaReflection)
                 {
-                    this.Monitor.Log("反射方法不可用，尝试模拟按键启用...", LogLevel.Info);
+                    this.Monitor.Log("Reflection unavailable. Trying a simulated keypress.", LogLevel.Info);
                     try
                     {
                         // 模拟 F9 按键
@@ -1124,12 +1144,12 @@ namespace AutoHideHost
                         // 给予一些延迟让按键处理完成
                         System.Threading.Thread.Sleep(100);
 
-                        this.Monitor.Log("已尝试模拟按键启用 Always On Server", LogLevel.Info);
+                        this.Monitor.Log("Attempted to enable Always On Server via a simulated keypress.", LogLevel.Info);
                         enabledViaReflection = true;
                     }
                     catch (Exception ex)
                     {
-                        this.Monitor.Log($"模拟按键失败: {ex.Message}", LogLevel.Debug);
+                        this.Monitor.Log($"Simulated keypress failed: {ex.Message}", LogLevel.Debug);
                     }
                 }
 
@@ -1140,13 +1160,13 @@ namespace AutoHideHost
                 }
                 else
                 {
-                    this.Monitor.Log("✓ 自动暂停功能已启用（没有玩家时暂停，有玩家时继续）", LogLevel.Info);
+                    this.Monitor.Log("Auto-pause enabled. The game pauses when empty and resumes when players join.", LogLevel.Info);
                 }
             }
             catch (Exception ex)
             {
-                this.Monitor.Log($"启用 Always On Server 时出错: {ex.Message}", LogLevel.Error);
-                this.Monitor.Log($"堆栈: {ex.StackTrace}", LogLevel.Debug);
+                this.Monitor.Log($"Failed to enable Always On Server: {ex.Message}", LogLevel.Error);
+                this.Monitor.Log($"Stack trace: {ex.StackTrace}", LogLevel.Debug);
             }
         }
 
@@ -1157,18 +1177,14 @@ namespace AutoHideHost
         {
             this.Monitor.Log("", LogLevel.Info);
             this.Monitor.Log("==========================================", LogLevel.Info);
-            this.Monitor.Log("⚠ MANUAL ACTION REQUIRED / 需要手动操作", LogLevel.Info);
+            this.Monitor.Log("Manual action required", LogLevel.Info);
             this.Monitor.Log("==========================================", LogLevel.Info);
             this.Monitor.Log("", LogLevel.Info);
-            this.Monitor.Log("请手动启用 Always On Server 以使用自动暂停功能：", LogLevel.Info);
             this.Monitor.Log("Please manually enable Always On Server for auto-pause:", LogLevel.Info);
             this.Monitor.Log("", LogLevel.Info);
-            this.Monitor.Log("方法1 / Method 1: 通过 VNC 连接，按 F9 键", LogLevel.Info);
-            this.Monitor.Log("                  Connect via VNC, press F9 key", LogLevel.Info);
-            this.Monitor.Log("方法2 / Method 2: 在游戏内控制台输入: server", LogLevel.Info);
-            this.Monitor.Log("                  In-game console, type: server", LogLevel.Info);
+            this.Monitor.Log("Method 1: Connect via VNC and press F9.", LogLevel.Info);
+            this.Monitor.Log("Method 2: Enter 'server' in the in-game console.", LogLevel.Info);
             this.Monitor.Log("", LogLevel.Info);
-            this.Monitor.Log("启用后游戏将在没有玩家时自动暂停", LogLevel.Info);
             this.Monitor.Log("Game will auto-pause when no players are online", LogLevel.Info);
             this.Monitor.Log("==========================================", LogLevel.Info);
             this.Monitor.Log("", LogLevel.Info);
@@ -1184,8 +1200,8 @@ namespace AutoHideHost
 
             // 启动/刷新守护窗口
             guardWindowEnd = DateTime.Now.AddSeconds(Config.PeerConnectGuardSeconds);
-            this.Monitor.Log($"[守护窗口] 玩家 {e.Peer.PlayerID} 连接，启动{Config.PeerConnectGuardSeconds}秒守护窗口", LogLevel.Info);
-            LogDebug($"[守护窗口] 窗口结束时间: {guardWindowEnd:HH:mm:ss}");
+            this.Monitor.Log($"Player {e.Peer.PlayerID} connected. Starting a {Config.PeerConnectGuardSeconds}-second warp guard.", LogLevel.Info);
+            LogDebug($"Warp guard ends at {guardWindowEnd:HH:mm:ss}");
         }
 
         /// <summary>
@@ -1197,7 +1213,7 @@ namespace AutoHideHost
                 return;
 
             // 记录所有传送（调试用）
-            LogDebug($"[传送监控] {e.OldLocation?.Name ?? "null"} → {e.NewLocation?.Name ?? "null"}");
+            LogDebug($"Warp from {e.OldLocation?.Name ?? "null"} to {e.NewLocation?.Name ?? "null"}");
 
             // 检查是否在守护窗口内
             bool inGuardWindow = guardWindowEnd.HasValue && DateTime.Now < guardWindowEnd.Value;
@@ -1212,33 +1228,33 @@ namespace AutoHideHost
             // 详细诊断日志
             if (e.NewLocation?.Name == "Farm" || e.NewLocation?.Name == "FarmHouse")
             {
-                this.Monitor.Log($"[守护窗口-诊断] 传送到{e.NewLocation?.Name}", LogLevel.Debug);
-                this.Monitor.Log($"[守护窗口-诊断] inGuardWindow={inGuardWindow}, guardWindowEnd={guardWindowEnd?.ToString("HH:mm:ss")}", LogLevel.Debug);
-                this.Monitor.Log($"[守护窗口-诊断] inSleepSaveFlow={inSleepSaveFlow} (isSleepInProgress={isSleepInProgress}, saveOnNewDay={Game1.saveOnNewDay}, hasTriggeredSleep={hasTriggeredSleep})", LogLevel.Debug);
-                this.Monitor.Log($"[守护窗口-诊断] isUnexpectedWarp={isUnexpectedWarp}", LogLevel.Debug);
+                this.Monitor.Log($"Warp guard: destination={e.NewLocation?.Name}", LogLevel.Debug);
+                this.Monitor.Log($"Warp guard: inGuardWindow={inGuardWindow}, guardWindowEnd={guardWindowEnd?.ToString("HH:mm:ss")}", LogLevel.Debug);
+                this.Monitor.Log($"Warp guard: inSleepSaveFlow={inSleepSaveFlow} (isSleepInProgress={isSleepInProgress}, saveOnNewDay={Game1.saveOnNewDay}, hasTriggeredSleep={hasTriggeredSleep})", LogLevel.Debug);
+                this.Monitor.Log($"Warp guard: isUnexpectedWarp={isUnexpectedWarp}", LogLevel.Debug);
             }
 
             if (inGuardWindow && isUnexpectedWarp)
             {
-                this.Monitor.Log($"[守护窗口] ⚠️ 检测到意外传送到{e.NewLocation?.Name}！准备重新隐藏", LogLevel.Warn);
-                this.Monitor.Log($"[守护窗口] 原位置: {e.OldLocation?.Name}, 当前位置: {e.NewLocation?.Name}", LogLevel.Warn);
+                this.Monitor.Log($"Unexpected warp to {e.NewLocation?.Name}. Preparing to hide the host again.", LogLevel.Warn);
+                this.Monitor.Log($"Previous location: {e.OldLocation?.Name}, current location: {e.NewLocation?.Name}", LogLevel.Warn);
 
                 // 检查防抖：避免在短时间内重复隐藏
                 if (lastRehideTime.HasValue && (DateTime.Now - lastRehideTime.Value).TotalSeconds < 2)
                 {
-                    this.Monitor.Log($"[守护窗口] 防抖：距离上次隐藏不足2秒，跳过", LogLevel.Debug);
+                    this.Monitor.Log($"Skipping repeat hide within two seconds of the last hide.", LogLevel.Debug);
                     return;
                 }
 
                 // 调度重新隐藏（延迟指定帧数）
                 needRehide = true;
                 rehideTicks = Config.RehideDelayTicks;
-                this.Monitor.Log($"[守护窗口] 已调度重新隐藏（延迟{rehideTicks}帧）", LogLevel.Info);
+                this.Monitor.Log($"Scheduled host hide in {rehideTicks} ticks.", LogLevel.Info);
             }
             else if (isUnexpectedWarp && !inGuardWindow)
             {
                 // 不在守护窗口内，但仍然检测到意外传送（记录警告）
-                this.Monitor.Log($"[传送监控] ⚠️ 检测到{e.NewLocation?.Name}传送（守护窗口外）: {e.OldLocation?.Name} → {e.NewLocation?.Name}", LogLevel.Warn);
+                this.Monitor.Log($"Warp outside guard window at {e.NewLocation?.Name}: {e.OldLocation?.Name} to {e.NewLocation?.Name}", LogLevel.Warn);
             }
         }
 

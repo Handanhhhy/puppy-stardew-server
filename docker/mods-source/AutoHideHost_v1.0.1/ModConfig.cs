@@ -4,7 +4,7 @@ namespace AutoHideHost
     {
         public bool Enabled { get; set; } = true;
         public bool OnlyWhenIdle { get; set; } = true;
-        public int IdleMinutes { get; set; } = 10;
+        public int IdleGameMinutes { get; set; } = 30;
         public bool AutoHideOnLoad { get; set; } = true;
         public bool AutoHideDaily { get; set; } = true;
         public bool PauseWhenEmpty { get; set; } = false;  // 默认改为false，避免服务器暂停导致客户端无法连接
